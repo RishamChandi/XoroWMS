@@ -45,6 +45,13 @@ seconds), then enter the admin PIN (default **1234**).
   (e.g. Launcher3/Quickstep). Zebra devices with *Enterprise Home Screen* can instead list
   Xoro WMS as an allowed/auto-launch app there.
 
+### Camera and location
+
+If the WMS page asks for the camera (camera barcode scanning), microphone or location, the app
+passes the request on and Android shows its normal **Allow** prompt the first time. Only the
+site set as the WMS address can use them. If someone taps **Don't allow**, turn it back on in
+Android Settings → Apps → Xoro WMS → Permissions.
+
 The Back button navigates back inside the WMS but never closes the app. If Wi-Fi isn't ready
 yet (e.g. right after boot), the app shows "Can't reach the WMS" and retries every 10 seconds.
 

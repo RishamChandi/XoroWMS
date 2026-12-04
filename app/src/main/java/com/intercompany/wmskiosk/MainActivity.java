@@ -1,9 +1,11 @@
 package com.intercompany.wmskiosk;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -20,6 +22,8 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -33,6 +37,9 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.List;
 
 
 /**
@@ -49,6 +56,8 @@ public class MainActivity extends Activity {
     private static final long RETRY_DELAY_MS = 10000;
     private static final int REQ_FILE_CHOOSER = 1;
     private static final int REQ_SETTINGS = 2;
+    private static final int REQ_WEB_PERMISSIONS = 3;
+    private static final int REQ_LOCATION_PERMISSION = 4;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable retryLoad = this::reload;
@@ -63,6 +72,9 @@ public class MainActivity extends Activity {
     private int secretTaps;
     private long firstSecretTapAt;
     private ValueCallback<Uri[]> fileCallback;
+    private PermissionRequest pendingWebRequest;
+    private String pendingGeoOrigin;
+    private GeolocationPermissions.Callback pendingGeoCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -167,10 +179,141 @@ public class MainActivity extends Activity {
                     return false;
                 }
             }
+
+            // Camera / microphone requested by the page (e.g. camera barcode scanning).
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                runOnUiThread(() -> handleWebPermissionRequest(request));
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingWebRequest == request) {
+                    pendingWebRequest = null;
+                }
+            }
+
+            // navigator.geolocation requested by the page.
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin,
+                                                           GeolocationPermissions.Callback callback) {
+                handleGeolocationRequest(origin, callback);
+            }
         });
 
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 openExternally(Uri.parse(url)));
+    }
+
+    // ------------------------------------------------- Page permission requests
+
+    /** Only the configured WMS site may use the camera, microphone or location. */
+    private boolean isWmsOrigin(String origin) {
+        if (origin == null) {
+            return false;
+        }
+        String wmsHost = Uri.parse(prefs.url()).getHost();
+        String host = Uri.parse(origin).getHost();
+        return wmsHost != null && wmsHost.equalsIgnoreCase(host);
+    }
+
+    private void handleWebPermissionRequest(PermissionRequest request) {
+        if (!isWmsOrigin(String.valueOf(request.getOrigin()))) {
+            request.deny();
+            return;
+        }
+        List<String> androidPerms = new ArrayList<>();
+        for (String resource : request.getResources()) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                androidPerms.add(Manifest.permission.CAMERA);
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                androidPerms.add(Manifest.permission.RECORD_AUDIO);
+            }
+        }
+        if (pendingWebRequest != null) {
+            pendingWebRequest.deny();
+        }
+        pendingWebRequest = request;
+        List<String> missing = missingPermissions(androidPerms);
+        if (missing.isEmpty()) {
+            finishWebPermissionRequest();
+        } else {
+            requestPermissions(missing.toArray(new String[0]), REQ_WEB_PERMISSIONS);
+        }
+    }
+
+    /** Grants the pending page request the resources Android has allowed. */
+    private void finishWebPermissionRequest() {
+        PermissionRequest request = pendingWebRequest;
+        pendingWebRequest = null;
+        if (request == null) {
+            return;
+        }
+        List<String> granted = new ArrayList<>();
+        for (String resource : request.getResources()) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                if (hasPermission(Manifest.permission.CAMERA)) {
+                    granted.add(resource);
+                }
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    granted.add(resource);
+                }
+            }
+        }
+        if (granted.isEmpty()) {
+            request.deny();
+        } else {
+            request.grant(granted.toArray(new String[0]));
+        }
+    }
+
+    private void handleGeolocationRequest(String origin, GeolocationPermissions.Callback callback) {
+        if (!isWmsOrigin(origin)) {
+            callback.invoke(origin, false, false);
+            return;
+        }
+        if (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            callback.invoke(origin, true, true);
+            return;
+        }
+        if (pendingGeoCallback != null) {
+            pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
+        }
+        pendingGeoOrigin = origin;
+        pendingGeoCallback = callback;
+        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION_PERMISSION);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        if (requestCode == REQ_WEB_PERMISSIONS) {
+            finishWebPermissionRequest();
+        } else if (requestCode == REQ_LOCATION_PERMISSION && pendingGeoCallback != null) {
+            boolean allowed = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION);
+            pendingGeoCallback.invoke(pendingGeoOrigin, allowed, allowed);
+            pendingGeoCallback = null;
+            pendingGeoOrigin = null;
+        } else {
+            super.onRequestPermissionsResult(requestCode, permissions, results);
+        }
+    }
+
+    private List<String> missingPermissions(List<String> permissions) {
+        List<String> missing = new ArrayList<>();
+        for (String permission : permissions) {
+            if (!hasPermission(permission)) {
+                missing.add(permission);
+            }
+        }
+        return missing;
+    }
+
+    private boolean hasPermission(String permission) {
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
     private View buildErrorPanel() {
